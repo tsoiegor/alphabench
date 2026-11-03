@@ -14,6 +14,7 @@ from uuid import uuid4
 
 from alphabench.config import SuiteConfig
 from alphabench.io import read_json, write_json
+from alphabench.models import annotation_downloads
 from alphabench.registry import build_benchmark
 from alphabench.resources import make_references
 
@@ -131,8 +132,16 @@ def run_suite(suite: SuiteConfig, names: list[str], *, resume: Path | None = Non
         benchmark = build_benchmark(suite.benchmarks[name], suite)
         benchmark.validate_model_config(suite.model)
         benchmark.check_ready().require()
+    references = make_references(suite)
     for name in suite.model.references.values():
-        make_references(suite)[name].check_processed().require()
+        references[name].check_processed().require()
+    for resources in annotation_downloads(suite.model, references).values():
+        for resource in resources.values():
+            if not resource.check_downloaded().ready:
+                raise ValueError(
+                    f"Missing model annotations: {resource.path}. "
+                    "Run 'alphabench download --config <config.yaml>' first."
+                )
 
     visible = visible_gpus()
     indices = (

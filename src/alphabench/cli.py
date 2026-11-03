@@ -6,6 +6,7 @@ from pathlib import Path
 
 from alphabench.config import ExecutionConfig, load_config
 from alphabench.io import read_json, write_json
+from alphabench.models import annotation_downloads
 from alphabench.registry import BUILTINS, benchmark_class, build_benchmark
 from alphabench.resources import make_references
 
@@ -68,6 +69,7 @@ def execute(args) -> int:
     # Validate every selected benchmark before downloading or modifying anything.
     benchmarks = {name: build_benchmark(suite.benchmarks[name], suite) for name in names}
     references = make_references(suite)
+    annotations = annotation_downloads(suite.model, references)
     if args.command == "status":
         ready = True
         for name, benchmark in benchmarks.items():
@@ -86,6 +88,13 @@ def execute(args) -> int:
             for problem in status.problems:
                 print(f"  {problem}")
             ready &= status.ready
+        for organism, resources in annotations.items():
+            for name, resource in resources.items():
+                status = resource.check_downloaded()
+                print(f"[model {organism} {name}] {'ready' if status.ready else 'not ready'}")
+                for problem in status.problems:
+                    print(f"  {problem}")
+                ready &= status.ready
         return 0 if ready else 1
     if args.command in {"run", "all"}:
         for benchmark in benchmarks.values():
@@ -102,7 +111,13 @@ def execute(args) -> int:
             benchmark.download()
         for name in dict.fromkeys(suite.model.references.values()):
             references[name].download()
+        for resources in annotations.values():
+            for resource in resources.values():
+                resource.download()
     if args.command in {"process", "all"}:
+        for resources in annotations.values():
+            for resource in resources.values():
+                resource.check_downloaded().require()
         for name in dict.fromkeys(suite.model.references.values()):
             references[name].process()
         for name, benchmark in benchmarks.items():

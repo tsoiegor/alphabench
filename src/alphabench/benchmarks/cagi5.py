@@ -242,10 +242,9 @@ class CAGI5Benchmark(Benchmark):
                 if len(errors) == 10:
                     break
         if errors:
-            #raise ValueError(
-            #    "Reference/coordinate mismatch (up to 10 examples):\n" + "\n".join(errors)
-            #)
-            print(errors)
+            raise ValueError(
+                "Reference/coordinate mismatch (up to 10 examples):\n" + "\n".join(errors)
+            )
 
     def validate_model(self, model) -> None:
         from alphagenome_research.model import dna_model

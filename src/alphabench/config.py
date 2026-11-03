@@ -20,6 +20,25 @@ class ReferenceConfig(Settings):
     fasta_path: Path | None = None
 
 
+class AnnotationConfig(Settings):
+    gtf: str
+    splice_site_starts: str
+    splice_site_ends: str
+
+
+def default_annotations() -> dict[str, AnnotationConfig]:
+    base = "https://storage.googleapis.com/alphagenome/reference/gencode"
+    organisms = {"homo_sapiens": ("hg38", "v46"), "mus_musculus": ("mm10", "vM23")}
+    return {
+        organism: AnnotationConfig(
+            gtf=f"{base}/{assembly}/gencode.{version}.annotation.gtf.gz.feather",
+            splice_site_starts=f"{base}/{assembly}/gencode.{version}.splice_sites_starts.feather",
+            splice_site_ends=f"{base}/{assembly}/gencode.{version}.splice_sites_ends.feather",
+        )
+        for organism, (assembly, version) in organisms.items()
+    }
+
+
 class ModelConfig(Settings):
     backend: Literal["alphagenome_local"] = "alphagenome_local"
     source: Literal["huggingface", "kaggle"] = "huggingface"
@@ -27,6 +46,16 @@ class ModelConfig(Settings):
     references: dict[Literal["homo_sapiens", "mus_musculus"], str] = Field(
         default_factory=lambda: {"homo_sapiens": "hg38"}
     )
+    annotations: dict[Literal["homo_sapiens", "mus_musculus"], AnnotationConfig] = Field(
+        default_factory=default_annotations
+    )
+
+    @model_validator(mode="after")
+    def validate_annotations(self):
+        missing = set(self.references) - set(self.annotations)
+        if missing:
+            raise ValueError(f"Missing model annotation settings for: {sorted(missing)}")
+        return self
 
 
 class ExecutionConfig(Settings):
