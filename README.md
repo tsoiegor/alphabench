@@ -1,8 +1,12 @@
 # alphabench
 
 A small Python package for running configurable benchmarks with a reusable
-AlphaGenome model. CAGI5 is the first built-in benchmark. Other benchmarks can
+AlphaGenome model. CAGI5 and eQTL are built-in benchmarks. Other benchmarks can
 live in this package or in independently installed Python packages.
+
+Version 0.2.0 adds the AlphaGenome-eQTL benchmark with bundled variant tables and
+tissue mappings. Existing YAML configs remain valid. The download stage caches
+GENCODE gene and splice-site annotations for the shared model loader.
 
 The lifecycle is explicit:
 
@@ -39,8 +43,9 @@ For Hugging Face weights, accept the model terms and authenticate before startin
 GPU workers, for example with `hf auth login` or an existing `HF_TOKEN`. Workers
 use the same checkpoint cache; GPU model replicas occupy separate device memory.
 
-This implementation has not been run against AlphaGenome or remote GPUs. Only
-syntax, formatting, and static code checks were performed locally.
+This implementation has not been run against AlphaGenome or remote GPUs. Local
+checks cover syntax, formatting, loader configuration, and eQTL parity against
+the original scripts using controlled model outputs and supplied prediction files.
 
 ## Commands
 
@@ -77,6 +82,72 @@ Disabled entries are skipped by default; explicitly naming one runs it anyway.
 Relative data, output, and supplied FASTA paths resolve against the YAML file's
 directory, independently of the shell's working directory. Unknown configuration
 fields and duplicate YAML keys are errors.
+
+## eQTL benchmark
+
+The built-in `eqtl` benchmark reproduces the prediction-table construction and
+metric calculations in [calengil/AlphaGenome-eQTL](https://github.com/calengil/AlphaGenome-eQTL),
+pinned to commit `79c4cdf144a2ea21ec249b6e0d61902ce73e6ebb`. All three variant tables
+and the tissue mapping are included in the installed package, with SHA-256 checksums.
+They are not downloaded at runtime. `download` still obtains the shared reference
+and model annotations, reusing the cache when available.
+
+```bash
+python -m pip install -e .
+alphabench download --config configs/eqtl.yaml
+alphabench process --config configs/eqtl.yaml
+CUDA_VISIBLE_DEVICES=0 alphabench run --config configs/eqtl.yaml
+```
+
+The config runs SNVs, merged indels, and split indels with `fold_1`. Select one
+with `--benchmark eqtl_snv`, `--benchmark eqtl_indel_merged`, or
+`--benchmark eqtl_indel_split`. With one visible GPU, the same loaded model is
+reused for all three. To run alongside CAGI5, copy these benchmark entries into
+your existing suite config; no model-loader changes are needed.
+
+The original procedure is preserved:
+
+- Inner join the input table with the tissue mapping on `dataset_id`.
+- Use the recommended RNA-seq `GeneMaskLFCScorer`, variant-centred 1,048,576-bp
+  intervals, and explicit `+` interval strand. Positions and indel alleles are
+  passed through without conversion or normalization.
+- Call `tidy_scores` with `match_gene_strand=True` and
+  `include_extended_metadata=True`; remove gene-ID version suffixes and average
+  raw scores by gene and `gtex_tissue`.
+- Preserve duplicate mapping/target rows and the complete gene-by-mapped-tissue
+  output. Missing gene/tissue predictions become `0.0`; existing NaNs remain NaNs.
+- Append `_b38` to exported variant IDs, sort stably by tissue, cast predictions
+  and coefficient targets to float32, and define a positive sign as `beta >= 0`
+  before casting beta. Retain both AUROC- and AUPRC-labelled copies in the sign file.
+- Compute AUROC for sign and Spearman for coefficient within each tissue after
+  dropping missing target/prediction pairs. Skip undefined tissue metrics and
+  weight eligible tissue metrics by their evaluated row counts. AUPRC is not
+  computed by the original metric script. Undefined aggregate metrics are stored
+  as JSON `null` and printed as `nan`.
+
+Each result directory contains `predictions.parquet`, `metrics.json`, the normal
+run manifest, resumable `batches/*.parquet`, and `<dataset>_coeff.feather` and
+`<dataset>_sign.feather`. The Feather column order, dtypes, row order, and duplicate
+rows match the original script given identical model scores. Those Feather files
+can be passed directly to the upstream `code/eqtl_metrics.py`.
+
+The upstream script uses the hosted AlphaGenome API; alphabench uses its shared
+local research model. Matching checkpoint names alone does not establish bitwise
+equality across these backends. Exact GPU prediction parity has not been verified;
+it also depends on weights, reference/annotation versions, library versions and
+numerical execution. The scorer lookup intentionally matches upstream's
+`RECOMMENDED_VARIANT_SCORERS["RNA_SEQ"]` rather than substituting a custom scorer.
+The historical scorer string in exported files is retained verbatim.
+
+CPU parity tests execute the unmodified upstream scripts against controlled
+scores, compare both Feather tables exactly, and verify checkpoint reuse:
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+See [eQTL provenance](src/alphabench/assets/eqtl/README.md) for the bundled inputs
+and reference scripts.
 
 ## Multiple GPUs
 
@@ -128,6 +199,25 @@ MD5 checksum. The reference is the exact
 requested for this project. Processing decompresses it and creates its `.fai`
 index before model construction. The example config also supplies UCSC's MD5
 checksum for this compressed FASTA.
+
+The model also uses the upstream GENCODE v46 gene annotation and splice-site
+start/end tables for hg38 (about 343 MB combined). `download` caches these Feather
+files once alongside the reference; they are already processed and need no
+decompression. `status` and `run` check them before GPU workers start. AlphaGenome's
+variant path currently enters splice-junction code even for the DNASE scorer, so
+omitting these inputs can raise `None is not a valid value for jnp.array`.
+The loader supplies gene annotations as well, so AlphaGenome can construct its
+reference gene masks correctly.
+
+Default annotation URLs match AlphaGenome's upstream organism settings: GENCODE
+v46 for hg38 and vM23 for mm10. To override them, supply all three URLs under
+`model.annotations.<organism>` using keys `gtf`, `splice_site_starts`, and
+`splice_site_ends`. These annotations must match the selected genome assembly.
+
+When updating from 0.1.0, keep your current config and prepared data, run
+`alphabench download --config configs/cagi5.yaml`, and start a new run. Reprocessing
+the variant table is unnecessary for this update. Existing runs cannot be resumed
+across this change in model inputs.
 
 Defaults preserve these choices from the script:
 
@@ -302,7 +392,7 @@ For direct Python use, build benchmarks and load the model explicitly:
 from pathlib import Path
 
 from alphabench.config import load_config
-from alphabench.models import load_model
+from alphabench.models import annotation_downloads, load_model
 from alphabench.registry import build_benchmark
 from alphabench.resources import make_references
 
@@ -311,7 +401,11 @@ benchmark = build_benchmark(suite.benchmarks["cagi5_enformer_mapping"], suite)
 benchmark.download()
 benchmark.process()
 benchmark.validate_model_config(suite.model)
-model = load_model(suite.model, make_references(suite))
+references = make_references(suite)
+for resources in annotation_downloads(suite.model, references).values():
+    for resource in resources.values():
+        resource.download()
+model = load_model(suite.model, references)
 benchmark.run(model, output_dir=Path("my-run"), model_config=suite.model)
 ```
 

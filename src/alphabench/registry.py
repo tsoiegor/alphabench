@@ -6,7 +6,10 @@ from alphabench.benchmark import Benchmark
 from alphabench.config import BenchmarkSpec, SuiteConfig
 from alphabench.resources import make_references
 
-BUILTINS = {"cagi5": "alphabench.benchmarks.cagi5:CAGI5Benchmark"}
+BUILTINS = {
+    "cagi5": "alphabench.benchmarks.cagi5:CAGI5Benchmark",
+    "eqtl": "alphabench.benchmarks.eqtl:EQTLBenchmark",
+}
 
 
 def benchmark_class(name: str) -> type[Benchmark]:

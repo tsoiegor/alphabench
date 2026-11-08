@@ -192,6 +192,7 @@ def package_versions() -> dict[str, str]:
         "numpy",
         "pandas",
         "scipy",
+        "scikit-learn",
     ]:
         try:
             result[package] = version(package)
