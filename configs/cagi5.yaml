@@ -47,8 +47,28 @@ benchmarks:
       metrics: [pearson, spearman]
       group_by: [Element, Cell_Type]
 
+
   cagi5_borzoi_mapping:
     type: cagi5
-    enabled: false          # Enable to run the second mapping with the same model.
     config:
+      reference: hg38
+      organism: homo_sapiens
+      variants_url: https://zenodo.org/records/17453603/files/Kircher_GRCh38_ALL.tsv?download=1
+      variants_checksum: md5:eacbb118660a3bd39575d88b1a03f7a7
+      position_base: 0       # Preserves the supplied script's Position + 1 conversion.
+      min_tags: 10           # Strict Tags > 10, as in the supplied script.
       locus_ontology_profile: borzoi
+      unmapped_loci: exclude # The source table contains additional loci.
+      validate_reference: true
+      interval_size: 1048576
+      max_workers: 20        # AlphaGenome scoring threads within one GPU worker.
+      batch_size: 32
+      scorer:
+        type: center_mask
+        requested_output: DNASE
+        width: 501
+        aggregation_type: DIFF_SUM
+      score_aggregation: tracks_mean
+      target_column: Value
+      metrics: [pearson, spearman]
+      group_by: [Element, Cell_Type]
