@@ -1,10 +1,11 @@
 {
-  "repository": "https://github.com/calengil/AlphaGenome-eQTL",
   "commit": "79c4cdf144a2ea21ec249b6e0d61902ce73e6ebb",
+  "repository": "https://github.com/calengil/AlphaGenome-eQTL",
   "sha256": {
-    "snv_eqtl.tsv": "bfb5bbca947ca2d1322e7a5fc3cd3a0f1f12b0318d971f4647ae2ac2a056c6bf",
+    "ag2_tissue_mapping.tsv": "4fb9541c36874a69c4727aafc7ced611c6925a0cabb4ac143eb8f3dd0768f4cc",
     "indel_credible_sets_merged.tsv": "67417df24c3ce6a950a444137eb1de97375ade7b1ce9f663776547a0bce840ff",
     "indel_credible_sets_split.tsv": "e15adc32e9c04e4d241f5bce4c1a80626191a0a3288d7c74b3d71e90472531d7",
+    "snv_eqtl.tsv": "bfb5bbca947ca2d1322e7a5fc3cd3a0f1f12b0318d971f4647ae2ac2a056c6bf",
     "tissue_mapping.tsv": "a2ee81575933b3f68107b964f2766399d71909a7d59b03d9c3d5e0ec365a70b9"
   }
 }

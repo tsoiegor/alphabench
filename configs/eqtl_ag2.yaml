@@ -1,23 +1,18 @@
-# Paths are relative to this file. Variant tables and tissue mappings are bundled.
+# Paths are relative to this file. Change model.checkpoint to all_folds as needed.
 data_dir: ../data
 output_dir: ../results
-
 references:
   hg38:
     url: https://hgdownload.soe.ucsc.edu/goldenPath/hg38/bigZips/hg38.fa.gz
     checksum: md5:1c9dcaddfa41027f17cd8f7a82c7293b
-    # fasta_path: /path/to/hg38.fa
-
 model:
-  source: huggingface
   checkpoint: fold_1
   references:
     homo_sapiens: hg38
-
+  backend: alphagenome2_api
+  api_requests_per_second: 3.4
 execution:
-  mode: auto
-  devices: auto
-
+  mode: sequential
 benchmarks:
   eqtl_snv:
     type: eqtl

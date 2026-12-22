@@ -1,41 +1,37 @@
-# Paths are relative to this file. Keep a copy of this config with your experiment.
+# Paths are relative to this file. Change model.checkpoint to all_folds as needed.
+# Set model.backend to alphagenome_api for hosted AG1 scoring.
 data_dir: ../data
 output_dir: ../results
-
 references:
   hg38:
     url: https://hgdownload.soe.ucsc.edu/goldenPath/hg38/bigZips/hg38.fa.gz
     checksum: md5:1c9dcaddfa41027f17cd8f7a82c7293b
-    # To reuse a local uncompressed genome, set fasta_path instead:
-    # fasta_path: /path/to/hg38.fa
-    # process will create hg38.fa.fai if needed.
-
 model:
   backend: alphagenome_local
   source: huggingface
   checkpoint: fold_1
   references:
     homo_sapiens: hg38
-
 execution:
-  mode: auto                 # sequential, parallel, or auto
-  devices: auto              # or [0, 1], relative to CUDA_VISIBLE_DEVICES
-
+  mode: auto
+  devices: auto
 benchmarks:
   cagi5_enformer_mapping:
     type: cagi5
     config:
+      assay_elements: &id001 [F9, GP1BA, HBB, HBG1, HNF4A, IRF4, IRF6, LDLR, MSMB, PKLR-48h, SORT1, TERT-HEK,
+        TERT-GBM, ZFAND3]
       reference: hg38
       organism: homo_sapiens
       variants_url: https://zenodo.org/records/17453603/files/Kircher_GRCh38_ALL.tsv?download=1
       variants_checksum: md5:eacbb118660a3bd39575d88b1a03f7a7
-      position_base: 0       # Preserves the supplied script's Position + 1 conversion.
-      min_tags: 10           # Strict Tags > 10, as in the supplied script.
+      position_base: 0
+      min_tags: 10
       locus_ontology_profile: enformer
-      unmapped_loci: exclude # The source table contains additional loci.
+      unmapped_loci: exclude
       validate_reference: true
       interval_size: 1048576
-      max_workers: 20        # AlphaGenome scoring threads within one GPU worker.
+      max_workers: 20
       batch_size: 32
       scorer:
         type: center_mask
@@ -46,22 +42,46 @@ benchmarks:
       target_column: Value
       metrics: [pearson, spearman]
       group_by: [Element, Cell_Type]
-
-
   cagi5_borzoi_mapping:
     type: cagi5
     config:
+      assay_elements: *id001
       reference: hg38
       organism: homo_sapiens
       variants_url: https://zenodo.org/records/17453603/files/Kircher_GRCh38_ALL.tsv?download=1
       variants_checksum: md5:eacbb118660a3bd39575d88b1a03f7a7
-      position_base: 0       # Preserves the supplied script's Position + 1 conversion.
-      min_tags: 10           # Strict Tags > 10, as in the supplied script.
+      position_base: 0
+      min_tags: 10
       locus_ontology_profile: borzoi
-      unmapped_loci: exclude # The source table contains additional loci.
+      unmapped_loci: exclude
       validate_reference: true
       interval_size: 1048576
-      max_workers: 20        # AlphaGenome scoring threads within one GPU worker.
+      max_workers: 20
+      batch_size: 32
+      scorer:
+        type: center_mask
+        requested_output: DNASE
+        width: 501
+        aggregation_type: DIFF_SUM
+      score_aggregation: tracks_mean
+      target_column: Value
+      metrics: [pearson, spearman]
+      group_by: [Element, Cell_Type]
+  cagi5_borzoi_tubule_mapping:
+    type: cagi5
+    config:
+      assay_elements: *id001
+      locus_ontology_profile: borzoi_tubule
+      reference: hg38
+      organism: homo_sapiens
+      variants_url: https://zenodo.org/records/17453603/files/Kircher_GRCh38_ALL.tsv?download=1
+      variants_checksum: md5:eacbb118660a3bd39575d88b1a03f7a7
+      position_base: 0
+      min_tags: 10
+      unmapped_loci: exclude
+      validate_reference: true
+      interval_size: 1048576
+      max_workers: 20
       batch_size: 32
       scorer:
         type: center_mask

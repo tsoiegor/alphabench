@@ -70,6 +70,7 @@ def execute(args) -> int:
     benchmarks = {name: build_benchmark(suite.benchmarks[name], suite) for name in names}
     references = make_references(suite)
     annotations = annotation_downloads(suite.model, references)
+    model_references = () if suite.model.hosted else dict.fromkeys(suite.model.references.values())
     if args.command == "status":
         ready = True
         for name, benchmark in benchmarks.items():
@@ -82,7 +83,7 @@ def execute(args) -> int:
                 for problem in status.problems:
                     print(f"    {problem}")
                 ready &= status.ready
-        for name in dict.fromkeys(suite.model.references.values()):
+        for name in model_references:
             status = references[name].check_processed()
             print(f"[model reference {name}] {'ready' if status.ready else 'not ready'}")
             for problem in status.problems:
@@ -109,7 +110,7 @@ def execute(args) -> int:
         for name, benchmark in benchmarks.items():
             print(f"[{name}] Downloading required resources", flush=True)
             benchmark.download()
-        for name in dict.fromkeys(suite.model.references.values()):
+        for name in model_references:
             references[name].download()
         for resources in annotations.values():
             for resource in resources.values():
@@ -118,7 +119,7 @@ def execute(args) -> int:
         for resources in annotations.values():
             for resource in resources.values():
                 resource.check_downloaded().require()
-        for name in dict.fromkeys(suite.model.references.values()):
+        for name in model_references:
             references[name].process()
         for name, benchmark in benchmarks.items():
             print(f"[{name}] Preparing data", flush=True)

@@ -7,6 +7,8 @@ import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from filelock import FileLock
+
 from alphabench.config import ReferenceConfig
 from alphabench.io import file_state, read_json, write_json
 
@@ -54,6 +56,11 @@ class Download:
         return DataStatus([f"Missing, changed or unverified download: {self.path}"])
 
     def download(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with FileLock(str(self.path) + ".lock"):
+            self._download_locked()
+
+    def _download_locked(self) -> None:
         if self.check_downloaded().ready:
             print(f"Using {self.path}", flush=True)
             return
@@ -137,6 +144,11 @@ class Reference:
             return DataStatus([f"Missing or stale FASTA/index: {self.fasta_path}"])
 
     def process(self) -> None:
+        self.root.mkdir(parents=True, exist_ok=True)
+        with FileLock(str(self.root / ".process.lock")):
+            self._process_locked()
+
+    def _process_locked(self) -> None:
         if self.check_processed().ready:
             print(f"Using prepared reference {self.fasta_path}", flush=True)
             return

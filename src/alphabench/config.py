@@ -40,9 +40,13 @@ def default_annotations() -> dict[str, AnnotationConfig]:
 
 
 class ModelConfig(Settings):
-    backend: Literal["alphagenome_local"] = "alphagenome_local"
+    backend: Literal["alphagenome_local", "alphagenome_api", "alphagenome2_api"] = (
+        "alphagenome_local"
+    )
     source: Literal["huggingface", "kaggle"] = "huggingface"
     checkpoint: str = "fold_1"
+    api_timeout: float = Field(default=30, gt=0, allow_inf_nan=False)
+    api_requests_per_second: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     references: dict[Literal["homo_sapiens", "mus_musculus"], str] = Field(
         default_factory=lambda: {"homo_sapiens": "hg38"}
     )
@@ -50,8 +54,20 @@ class ModelConfig(Settings):
         default_factory=default_annotations
     )
 
+    @property
+    def hosted(self) -> bool:
+        return self.backend != "alphagenome_local"
+
     @model_validator(mode="after")
     def validate_annotations(self):
+        self.checkpoint = self.checkpoint.lower()
+        if self.hosted:
+            versions = {"all_folds", "fold_1"}
+            if self.backend == "alphagenome_api":
+                versions.update({"fold_0", "fold_2", "fold_3"})
+            if self.checkpoint not in versions:
+                raise ValueError(f"{self.backend} does not support checkpoint {self.checkpoint!r}")
+            return self
         missing = set(self.references) - set(self.annotations)
         if missing:
             raise ValueError(f"Missing model annotation settings for: {sorted(missing)}")

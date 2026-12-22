@@ -38,6 +38,7 @@ class EQTLConfig(Settings):
     )
     reference: str = "hg38"
     batch_size: PositiveInt = 32
+    max_workers: PositiveInt = 5
 
 
 class EQTLBenchmark(Benchmark):
@@ -101,20 +102,97 @@ class EQTLBenchmark(Benchmark):
         with self.asset("tissue_mapping.tsv").open("r", encoding="utf-8") as handle:
             return pd.read_csv(handle, sep="\t")
 
-    def validate_model(self, model) -> None:
-        from alphagenome_research.model import dna_model
+    def bind_model(self, model, model_config):
+        from alphabench.models import scoring_adapter
 
-        tracks = model.output_metadata(dna_model.Organism.HOMO_SAPIENS).rna_seq
-        if tracks is None or "gtex_tissue" not in tracks:
-            raise ValueError("eQTL scoring requires RNA_SEQ tracks with gtex_tissue metadata")
+        return scoring_adapter(model, model_config)
+
+    def load_ag2_mapping(self):
+        # The 49 condition IDs were matched by exact ontology CURIE between
+        # AG1 GTEx RNA-seq metadata and AG2 observed GTEx RNA-seq metadata.
+        path = self.asset("ag2_tissue_mapping.tsv")
+        manifest = json.loads(self.asset("manifest.json").read_text(encoding="utf-8"))
+        if (
+            hashlib.sha256(path.read_bytes()).hexdigest()
+            != manifest["sha256"]["ag2_tissue_mapping.tsv"]
+        ):
+            raise ValueError("AG2 eQTL tissue mapping checksum mismatch")
+        with path.open("r", encoding="utf-8") as handle:
+            return pd.read_csv(handle, sep="\t")
+
+    def validate_model(self, model) -> None:
+        tracks = model.metadata("homo_sapiens", "RNA_SEQ")
+        if tracks is None:
+            raise ValueError("eQTL requires RNA_SEQ tracks")
+        tissues = set(self.load_mapping()["alphagenome_label"])
+        if not model.condition_specific:
+            if "gtex_tissue" not in tracks or not tissues.issubset(set(tracks["gtex_tissue"])):
+                raise ValueError("eQTL requires RNA_SEQ tracks for all mapped GTEx tissues")
+            return
+
+        mapping = self.load_ag2_mapping()
+        if (
+            set(mapping["alphagenome_label"]) != tissues
+            or mapping["alphagenome_label"].duplicated().any()
+            or mapping["condition"].duplicated().any()
+        ):
+            raise ValueError("AG2 tissue mapping must cover exactly the benchmark GTEx tissues")
+        gtex = tracks.loc[
+            tracks["data_source"].eq("gtex") & tracks["imputation_mode"].eq("observed")
+        ]
+        if not set(mapping["condition"]).issubset(set(gtex["biosample_curie"])):
+            raise ValueError("AG2 lacks observed GTEx RNA_SEQ for one or more mapped conditions")
+        self.ag2_tissues = mapping.set_index("condition")["alphagenome_label"].to_dict()
+        self.ag2_tracks = set(gtex.loc[gtex["biosample_curie"].isin(self.ag2_tissues), "name"])
+
+    @staticmethod
+    def variant_interval(variant_id):
+        from alphagenome.data import genome
+
+        chromosome, position, ref, alt = variant_id.rsplit("_", 3)
+        variant = genome.Variant(chromosome, int(position), ref, alt)
+        interval = variant.reference_interval.resize(2**20)
+        interval = genome.Interval(interval.chromosome, interval.start, interval.end, strand="+")
+        return variant, interval
+
+    def _score_ag2_batch(self, model, scorer, groups):
+        # The original export includes all gene/tissue combinations, so score
+        # every GTEx condition for each variant, including non-target tissues.
+        requests = []
+        ids = {}
+        for variant_id, _ in groups:
+            variant, interval = self.variant_interval(variant_id)
+            ids[str(variant)] = variant_id
+            requests.extend((variant, interval, condition) for condition in self.ag2_tissues)
+        predictions = {}
+        request_batch_size = self.config.batch_size
+        for start in range(0, len(requests), request_batch_size):
+            batch = requests[start : start + request_batch_size]
+            variants, intervals, conditions = zip(*batch)
+            tidy = model.score_variants(
+                list(intervals),
+                list(variants),
+                scorer,
+                "homo_sapiens",
+                self.config.max_workers,
+                conditions=list(conditions),
+            )
+            if tidy is None or tidy.empty:
+                continue
+            tidy = tidy.loc[
+                tidy["imputation_mode"].eq("observed") & tidy["track_name"].isin(self.ag2_tracks)
+            ].copy()
+            gene_ids = tidy["gene_id"].str.split(".").str[0]
+            tissue = tidy["ontology_curie"].map(self.ag2_tissues)
+            variant_ids = tidy["variant_id"].astype(str).map(ids)
+            if variant_ids.isna().any() or tissue.isna().any():
+                raise ValueError("Unexpected variant or GTEx condition in AG2 eQTL scores")
+            raw = tidy.groupby([variant_ids, gene_ids, tissue])["raw_score"].mean()
+            predictions.update(raw.to_dict())
+        return predictions
 
     def predict(self, model, dataset, *, output_dir: Path, resume: bool):
-        from alphagenome.data import genome
-        from alphagenome.models import variant_scorers
-
-        scorer = variant_scorers.RECOMMENDED_VARIANT_SCORERS["RNA_SEQ"]
-        if not isinstance(scorer, variant_scorers.GeneMaskLFCScorer):
-            raise ValueError("The recommended RNA_SEQ scorer must be GeneMaskLFCScorer")
+        scorer = model.gene_scorer()
         mapping = self.load_mapping()
         groups = list(dataset.groupby("variant", sort=False)["gene_id"])
         batches = []
@@ -125,27 +203,33 @@ class EQTLBenchmark(Benchmark):
                 print(f"Reusing batch {start // self.config.batch_size + 1}", flush=True)
             else:
                 rows = []
-                for variant_id, genes in groups[start : start + self.config.batch_size]:
-                    chromosome, position, ref, alt = variant_id.rsplit("_", 3)
-                    variant = genome.Variant(chromosome, int(position), ref, alt)
-                    interval = variant.reference_interval.resize(2**20)
-                    interval = genome.Interval(
-                        interval.chromosome, interval.start, interval.end, strand="+"
-                    )
-                    score = model.score_variant(interval, variant, [scorer])[0]
-                    tidy = variant_scorers.tidy_scores(
-                        [[score]], match_gene_strand=True, include_extended_metadata=True
-                    )
-                    gene_ids = tidy["gene_id"].str.split(".").str[0]
-                    predictions = (
-                        tidy.groupby([gene_ids, "gtex_tissue"])["raw_score"].mean().to_dict()
-                    )
-                    # Iterating the mapping (not unique tissues) preserves upstream multiplicity.
+                chunk = groups[start : start + self.config.batch_size]
+                if model.condition_specific:
+                    predictions = self._score_ag2_batch(model, scorer, chunk)
                     rows.extend(
-                        [variant_id, gene_id, tissue, predictions.get((gene_id, tissue), 0.0)]
+                        [
+                            variant_id,
+                            gene_id,
+                            tissue,
+                            predictions.get((variant_id, gene_id, tissue), 0.0),
+                        ]
+                        for variant_id, genes in chunk
                         for gene_id in genes.unique()
                         for tissue in mapping["alphagenome_label"]
                     )
+                else:
+                    for variant_id, genes in chunk:
+                        variant, interval = self.variant_interval(variant_id)
+                        tidy = model.score_gene(interval, variant, scorer, "homo_sapiens")
+                        gene_ids = tidy["gene_id"].str.split(".").str[0]
+                        predictions = (
+                            tidy.groupby([gene_ids, "gtex_tissue"])["raw_score"].mean().to_dict()
+                        )
+                        rows.extend(
+                            [variant_id, gene_id, tissue, predictions.get((gene_id, tissue), 0.0)]
+                            for gene_id in genes.unique()
+                            for tissue in mapping["alphagenome_label"]
+                        )
                 batch = pd.DataFrame(
                     rows, columns=["variant_id", "gene_id", "tissue", "prediction"]
                 )

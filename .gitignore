@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+data/
+results/
+dist/
+.ruff_cache/
+
+.integration/
+.venv-api/

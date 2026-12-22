@@ -9,7 +9,7 @@ from pydantic import Field, PositiveInt, model_validator
 
 from alphabench.benchmark import Benchmark
 from alphabench.config import ModelConfig, Settings
-from alphabench.io import fingerprint, write_parquet
+from alphabench.io import fingerprint, read_json, write_parquet
 from alphabench.metrics import regression_metrics
 from alphabench.resources import Download
 
@@ -40,6 +40,11 @@ BORZOI_ONTOLOGIES = {
     "MSMB": ["UBERON:0002113"],
     "MYC": ["UBERON:0002113"],
     "TERT": ["UBERON:0002113"],
+}
+
+BORZOI_TUBULE_ONTOLOGIES = {
+    **BORZOI_ONTOLOGIES,
+    **{locus: ["CL:1000507"] for locus in ("HNF4A", "LDLR", "MSMB", "MYC", "TERT")},
 }
 
 
@@ -77,8 +82,9 @@ class CAGI5Config(Settings):
     position_base: Literal[0, 1] = 0
     min_tags: float = Field(default=10, ge=0, allow_inf_nan=False)
     loci: list[str] | None = None
+    assay_elements: list[str] | None = None
     unmapped_loci: Literal["exclude", "error"] = "exclude"
-    locus_ontology_profile: Literal["enformer", "borzoi"] = "enformer"
+    locus_ontology_profile: Literal["enformer", "borzoi", "borzoi_tubule"] = "enformer"
     locus_to_ontology: dict[str, list[str]] | None = None
     validate_reference: bool = True
     interval_size: PositiveInt = 2**20
@@ -86,6 +92,10 @@ class CAGI5Config(Settings):
     batch_size: PositiveInt = 32
     scorer: ScorerConfig = Field(default_factory=ScorerConfig)
     score_aggregation: Literal["tracks_mean", "ontologies_mean"] = "tracks_mean"
+    track_mode: Literal["observed", "imputed_supported", "imputed_exploratory"] = "observed"
+    condition_track_modes: dict[
+        str, Literal["observed", "imputed_supported", "imputed_exploratory"]
+    ] = Field(default_factory=dict)
     target_column: str = "Value"
     metrics: list[Literal["pearson", "spearman"]] = Field(
         default_factory=lambda: ["pearson", "spearman"]
@@ -137,16 +147,49 @@ class CAGI5Benchmark(Benchmark):
     def ontology_map(self) -> dict[str, list[str]]:
         if self.config.locus_to_ontology is not None:
             return self.config.locus_to_ontology
-        return {"enformer": ENFORMER_ONTOLOGIES, "borzoi": BORZOI_ONTOLOGIES}[
-            self.config.locus_ontology_profile
-        ]
+        return {
+            "enformer": ENFORMER_ONTOLOGIES,
+            "borzoi": BORZOI_ONTOLOGIES,
+            "borzoi_tubule": BORZOI_TUBULE_ONTOLOGIES,
+        }[self.config.locus_ontology_profile]
 
     def validate_model_config(self, model_config: ModelConfig) -> None:
         if model_config.references.get(self.config.organism) != self.config.reference:
             raise ValueError("The benchmark and model must use the same human reference")
+        if model_config.backend != "alphagenome2_api" and (
+            self.config.track_mode != "observed" or self.config.condition_track_modes
+        ):
+            raise ValueError("Imputation track modes require AlphaGenome 2")
+        if (
+            model_config.backend == "alphagenome2_api"
+            and self.config.scorer.requested_output == "PROCAP"
+        ):
+            raise ValueError("PROCAP is unavailable in AlphaGenome 2")
+        unknown = set(self.config.condition_track_modes) - {
+            condition for conditions in self.ontology_map.values() for condition in conditions
+        }
+        if unknown:
+            raise ValueError(f"Unknown track-mode conditions: {sorted(unknown)}")
+
+    def bind_model(self, model, model_config):
+        from alphabench.models import scoring_adapter
+
+        return scoring_adapter(model, model_config)
+
+    def select_assays(self, frame: pd.DataFrame) -> pd.DataFrame:
+        if self.config.assay_elements is None:
+            return frame
+
+        wanted = set(self.config.assay_elements)
+        missing = wanted - set(frame["Element"])
+        if missing:
+            raise ValueError(f"Requested assays have no remaining rows: {sorted(missing)}")
+
+        return frame.loc[frame["Element"].isin(wanted)].copy()
 
     def prepare_dataset(self):
         frame = pd.read_csv(self.downloads[0].path, sep="\t", dtype={"Chromosome": str})
+
         required = {
             "Element",
             "Chromosome",
@@ -162,6 +205,7 @@ class CAGI5Benchmark(Benchmark):
             raise ValueError(f"Missing dataset columns: {sorted(missing)}")
         frame.insert(0, "row_id", np.arange(len(frame)))
         counts = {"input_rows": len(frame)}
+
         frame = frame.loc[
             pd.to_numeric(frame["Tags"], errors="raise") > self.config.min_tags
         ].copy()
@@ -175,6 +219,28 @@ class CAGI5Benchmark(Benchmark):
             selected = frame["locus"].isin(self.config.loci)
             counts["excluded_locus_selection"] = int((~selected).sum())
             frame = frame.loc[selected].copy()
+
+        if self.config.assay_elements is not None:
+            wanted = set(self.config.assay_elements)
+            labels = frame["Element"].replace(
+                {
+                    "GP1BB": "GP1BA",
+                    "TERT-HEK293T": "TERT-HEK",
+                }
+            )
+            keep = labels.isin(wanted)
+
+            if missing := wanted - set(labels[keep]):
+                raise ValueError(f"Requested assays have no remaining rows: {sorted(missing)}")
+
+            counts["excluded_assay_selection"] = int((~keep).sum())
+            frame = frame.loc[keep].copy()
+
+            if frame["Cell_Type"].isna().any() or frame.groupby(
+                ["Element", "Cell_Type"]
+            ).ngroups != len(wanted):
+                raise ValueError("Expected exactly one assay/cell-type group per selected label")
+
         mapped = frame["locus"].isin(self.ontology_map)
         counts["excluded_unmapped"] = int((~mapped).sum())
         counts["unmapped_loci"] = sorted(frame.loc[~mapped, "locus"].unique().tolist())
@@ -246,31 +312,63 @@ class CAGI5Benchmark(Benchmark):
                 "Reference/coordinate mismatch (up to 10 examples):\n" + "\n".join(errors)
             )
 
-    def validate_model(self, model) -> None:
-        from alphagenome_research.model import dna_model
+    def mode_for(self, condition):
+        return self.config.condition_track_modes.get(condition, self.config.track_mode)
 
-        metadata = model.output_metadata(dna_model.Organism[self.config.organism.upper()])
-        tracks = getattr(metadata, self.config.scorer.requested_output.lower(), None)
+    def validate_model(self, model) -> None:
+        output = self.config.scorer.requested_output
+        tracks = model.metadata(self.config.organism, output)
         if tracks is None:
-            raise ValueError(f"Model has no {self.config.scorer.requested_output} output")
-        loci = pd.read_parquet(self.prepared_path, columns=["locus"])["locus"].unique()
-        required = {term for locus in loci for term in self.ontology_map[locus]}
-        missing = required - set(tracks["ontology_curie"].dropna().astype(str))
-        if missing:
-            raise ValueError(f"Model output lacks required ontologies: {sorted(missing)}")
+            raise ValueError(f"Model has no {output} output")
+        dataset = self.load_dataset()
+        required = {
+            term for locus in dataset["locus"].unique() for term in self.ontology_map[locus]
+        }
+        if not model.condition_specific:
+            missing = required - set(tracks["ontology_curie"].dropna().astype(str))
+            if missing:
+                raise ValueError(f"Model output lacks required ontologies: {sorted(missing)}")
+            return
+
+        available = model.supported_conditions(self.config.organism).set_index("condition")
+        counts = tracks.groupby("biosample_curie").size().to_dict()
+        self.track_counts = {}
+        for condition in sorted(required):
+            mode = self.mode_for(condition)
+            if condition not in available.index:
+                raise ValueError(f"Unsupported condition: {condition}")
+            if mode == "observed":
+                if condition not in counts:
+                    raise ValueError(f"No observed {output} tracks for {condition}")
+                self.track_counts[condition] = counts[condition]
+            else:
+                from alphagenome.data import genome
+
+                loci = [locus for locus, terms in self.ontology_map.items() if condition in terms]
+                first = dataset.loc[dataset["locus"].isin(loci), "variant"].iloc[0]
+                variant = genome.Variant.from_str(first)
+                interval = variant.reference_interval.resize(self.config.interval_size)
+                # Probe actual track modes, including non-observed channels.
+                metadata = model.condition_metadata(
+                    interval, self.config.organism, output, condition
+                )
+                count = int(metadata["imputation_mode"].eq(mode).sum())
+                if count == 0:
+                    raise ValueError(f"No {mode} {output} tracks for {condition}")
+                self.track_counts[condition] = count
 
     def predict(self, model, dataset, *, output_dir: Path, resume: bool):
-        from alphagenome.data import genome
-        from alphagenome.models import variant_scorers
-        from alphagenome_research.model import dna_model
+        if model.condition_specific:
+            return self._predict_ag2(model, dataset, output_dir=output_dir, resume=resume)
+        return self._predict_ag1(model, dataset, output_dir=output_dir, resume=resume)
 
-        scorer = variant_scorers.CenterMaskScorer(
-            requested_output=dna_model.OutputType[self.config.scorer.requested_output],
-            width=self.config.scorer.width,
-            aggregation_type=variant_scorers.AggregationType[self.config.scorer.aggregation_type],
+    def _predict_ag1(self, model, dataset, *, output_dir: Path, resume: bool):
+        from alphagenome.data import genome
+
+        scorer = model.center_scorer(self.config.scorer)
+        expected_tracks = len(
+            model.metadata(self.config.organism, self.config.scorer.requested_output)
         )
-        metadata = model.output_metadata(dna_model.Organism[self.config.organism.upper()])
-        expected_tracks = len(getattr(metadata, self.config.scorer.requested_output.lower()))
         unique = dataset["variant"].drop_duplicates().tolist()
         batches = []
         for start in range(0, len(unique), self.config.batch_size):
@@ -286,15 +384,9 @@ class CAGI5Benchmark(Benchmark):
                     variant.reference_interval.resize(self.config.interval_size)
                     for variant in variants
                 ]
-                output = model.score_variants(
-                    intervals,
-                    variants,
-                    variant_scorers=[scorer],
-                    organism=dna_model.Organism[self.config.organism.upper()],
-                    max_workers=self.config.max_workers,
-                    progress_bar=False,
+                scores = model.score_variants(
+                    intervals, variants, scorer, self.config.organism, self.config.max_workers
                 )
-                scores = variant_scorers.tidy_scores(output)
                 if scores is None or scores.empty:
                     raise ValueError(f"No scores returned for batch starting at {start}")
                 columns = ["variant_id", "ontology_curie", "raw_score"]
@@ -320,6 +412,123 @@ class CAGI5Benchmark(Benchmark):
             batches.append(scores)
             print(
                 f"Scored {min(start + len(ids), len(unique))}/{len(unique)} unique variants",
+                flush=True,
+            )
+        scores = pd.concat(batches, ignore_index=True)
+        write_parquet(scores, output_dir / "raw_scores.parquet")
+        return self.parse_scores(dataset, scores)
+
+    def _predict_ag2(self, model, dataset, *, output_dir: Path, resume: bool):
+        from alphagenome.data import genome
+
+        scorer = model.center_scorer(self.config.scorer)
+        pairs = dataset[["variant", "locus"]].copy()
+        pairs["ontology_curie"] = pairs.pop("locus").map(self.ontology_map)
+        pairs = pairs.explode("ontology_curie").drop_duplicates().reset_index(drop=True)
+        columns = [
+            "variant_id",
+            "ontology_curie",
+            "raw_score",
+            "track_name",
+            "track_strand",
+            "output_type",
+            "variant_scorer",
+            "imputation_mode",
+        ]
+        # Other completed profiles in this run may have scored the same pairs.
+        key = ["variant_id", "ontology_curie"]
+        reusable = []
+        for path in sorted(output_dir.parent.glob("*/raw_scores.parquet")):
+            if path.parent == output_dir:
+                continue
+            manifest = read_json(path.parent / "manifest.json")
+            prior = manifest["config"]
+            if (
+                manifest["status"] != "complete"
+                or manifest["model"] != model.config.model_dump(mode="json")
+                or manifest["benchmark_class"] != "alphabench.benchmarks.cagi5:CAGI5Benchmark"
+                or prior["scorer"] != self.config.scorer.model_dump(mode="json")
+                or prior["organism"] != self.config.organism
+                or prior["interval_size"] != self.config.interval_size
+            ):
+                continue
+            previous_scores = pd.read_parquet(path, columns=columns)
+            selected_modes = previous_scores["ontology_curie"].map(self.mode_for)
+            reusable.append(
+                previous_scores.loc[previous_scores["imputation_mode"].eq(selected_modes)]
+            )
+        if reusable:
+            known = pd.concat(reusable, ignore_index=True).drop_duplicates().set_index(key)
+            known_pairs = known.index.unique()
+        else:
+            known = pd.DataFrame(columns=columns).set_index(key)
+            known_pairs = known.index
+        if not known.empty:
+            counts = known.groupby(level=key).size()
+            valid = counts.eq(
+                counts.index.get_level_values("ontology_curie").map(self.track_counts)
+            )
+            known_pairs = counts.index[valid]
+        pair_index = pd.MultiIndex.from_frame(pairs, names=key)
+        print(
+            f"Planning {len(pairs)} variant/condition pairs "
+            f"({pair_index.isin(known_pairs).sum()} reusable from completed profiles)",
+            flush=True,
+        )
+        batches = []
+        for start in range(0, len(pairs), self.config.batch_size):
+            batch = pairs.iloc[start : start + self.config.batch_size]
+            batch_path = output_dir / "batches" / f"{start:08d}.parquet"
+            cached = resume and batch_path.is_file()
+            if cached:
+                scores = pd.read_parquet(batch_path)
+            else:
+                batch_index = pd.MultiIndex.from_frame(batch, names=key)
+                reused = batch_index.isin(known_pairs)
+                scores = known.loc[batch_index[reused]].reset_index() if reused.any() else None
+                missing = batch.loc[~reused]
+                if not missing.empty:
+                    variants = [genome.Variant.from_str(value) for value in missing["variant"]]
+                    intervals = [
+                        variant.reference_interval.resize(self.config.interval_size)
+                        for variant in variants
+                    ]
+                    new_scores = model.score_variants(
+                        intervals,
+                        variants,
+                        scorer,
+                        self.config.organism,
+                        self.config.max_workers,
+                        conditions=missing["ontology_curie"].tolist(),
+                    )
+                    if new_scores is None or new_scores.empty:
+                        raise ValueError(f"No scores returned for {batch_path}")
+                    requested_modes = new_scores["ontology_curie"].map(self.mode_for)
+                    new_scores = new_scores.loc[
+                        new_scores["imputation_mode"].eq(requested_modes), columns
+                    ].copy()
+                    new_scores["variant_id"] = new_scores["variant_id"].astype(str)
+                    scores = new_scores if scores is None else pd.concat([scores, new_scores])
+            expected = {
+                (variant, condition): self.track_counts[condition]
+                for variant, condition in batch.itertuples(index=False, name=None)
+            }
+            actual = scores.groupby(["variant_id", "ontology_curie"]).size().to_dict()
+            if (
+                actual != expected
+                or not scores["imputation_mode"]
+                .eq(scores["ontology_curie"].map(self.mode_for))
+                .all()
+            ):
+                raise ValueError(f"Score coverage or imputation-mode mismatch in {batch_path}")
+            if not np.isfinite(scores["raw_score"].to_numpy(dtype=float)).all():
+                raise ValueError(f"Nonfinite model scores in {batch_path}")
+            if not cached:
+                write_parquet(scores, batch_path)
+            batches.append(scores)
+            label = "Reused" if cached else "Scored"
+            print(
+                f"{label} through {start + len(batch)}/{len(pairs)} variant/condition pairs",
                 flush=True,
             )
         scores = pd.concat(batches, ignore_index=True)

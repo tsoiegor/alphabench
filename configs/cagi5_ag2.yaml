@@ -1,0 +1,138 @@
+# Paths are relative to this file. Change model.checkpoint to all_folds as needed.
+# CAGI5 uses the five selected alternative AG2 conditions.
+data_dir: ../data
+output_dir: ../results
+references:
+  hg38:
+    url: https://hgdownload.soe.ucsc.edu/goldenPath/hg38/bigZips/hg38.fa.gz
+    checksum: md5:1c9dcaddfa41027f17cd8f7a82c7293b
+model:
+  backend: alphagenome2_api
+  references:
+    homo_sapiens: hg38
+  checkpoint: fold_1
+  api_requests_per_second: 3.4
+execution:
+  mode: sequential
+benchmarks:
+  cagi5_enformer_mapping:
+    type: cagi5
+    config:
+      assay_elements: &id001 [F9, GP1BA, HBB, HBG1, HNF4A, IRF4, IRF6, LDLR, MSMB, PKLR-48h, SORT1, TERT-HEK,
+        TERT-GBM, ZFAND3]
+      reference: hg38
+      organism: homo_sapiens
+      variants_url: https://zenodo.org/records/17453603/files/Kircher_GRCh38_ALL.tsv?download=1
+      variants_checksum: md5:eacbb118660a3bd39575d88b1a03f7a7
+      position_base: 0
+      min_tags: 10
+      unmapped_loci: exclude
+      validate_reference: true
+      interval_size: 1048576
+      max_workers: 5
+      batch_size: 32
+      scorer:
+        type: center_mask
+        requested_output: DNASE
+        width: 501
+        aggregation_type: DIFF_SUM
+      score_aggregation: tracks_mean
+      target_column: Value
+      metrics: [pearson, spearman]
+      group_by: [Element, Cell_Type]
+      locus_to_ontology:
+        F9: &id002 ['EFO:0005384']
+        GP1BA: ['EFO:0002067']
+        HBB: ['EFO:0002067']
+        HBG1: &id003 ['UBERON:0002107_CL:0000765']
+        HNF4A: &id004 ['EFO:0001184']
+        IRF4: ['UBERON:0002097_CL:2000000', 'UBERON:0002097_CL:2000045', 'EFO:0005720']
+        IRF6: ['UBERON:0002097_CL:0000312', 'UBERON:0002097_CL:1001606']
+        LDLR: ['EFO:0001187']
+        MSMB: &id005 ['UBERON:0002367_CL:0002231']
+        PKLR: ['EFO:0002067']
+        SORT1: ['EFO:0001187']
+        TERT: ['UBERON:0002369']
+        ZFAND3: &id006 ['UBERON:0001264']
+      condition_track_modes:
+        UBERON:0002107_CL:0000765: imputed_supported
+  cagi5_borzoi_mapping:
+    type: cagi5
+    config:
+      assay_elements: *id001
+      reference: hg38
+      organism: homo_sapiens
+      variants_url: https://zenodo.org/records/17453603/files/Kircher_GRCh38_ALL.tsv?download=1
+      variants_checksum: md5:eacbb118660a3bd39575d88b1a03f7a7
+      position_base: 0
+      min_tags: 10
+      unmapped_loci: exclude
+      validate_reference: true
+      interval_size: 1048576
+      max_workers: 5
+      batch_size: 32
+      scorer:
+        type: center_mask
+        requested_output: DNASE
+        width: 501
+        aggregation_type: DIFF_SUM
+      score_aggregation: tracks_mean
+      target_column: Value
+      metrics: [pearson, spearman]
+      group_by: [Element, Cell_Type]
+      locus_to_ontology:
+        F9: *id002
+        GP1BA: ['EFO:0002067']
+        HBB: ['EFO:0002067']
+        HBG1: *id003
+        HNF4A: *id004
+        IRF4: ['UBERON:0002097_CL:2000000', 'UBERON:0002097_CL:2000045', 'EFO:0005720']
+        IRF6: ['UBERON:0002097_CL:0000312', 'UBERON:0002097_CL:1001606']
+        LDLR: ['UBERON:0002113']
+        MSMB: *id005
+        PKLR: ['EFO:0002067']
+        SORT1: ['EFO:0001187']
+        TERT: ['UBERON:0002113']
+        ZFAND3: *id006
+      condition_track_modes:
+        UBERON:0002107_CL:0000765: imputed_supported
+  cagi5_borzoi_tubule_mapping:
+    type: cagi5
+    config:
+      assay_elements: *id001
+      reference: hg38
+      organism: homo_sapiens
+      variants_url: https://zenodo.org/records/17453603/files/Kircher_GRCh38_ALL.tsv?download=1
+      variants_checksum: md5:eacbb118660a3bd39575d88b1a03f7a7
+      position_base: 0
+      min_tags: 10
+      unmapped_loci: exclude
+      validate_reference: true
+      interval_size: 1048576
+      max_workers: 5
+      batch_size: 32
+      scorer:
+        type: center_mask
+        requested_output: DNASE
+        width: 501
+        aggregation_type: DIFF_SUM
+      score_aggregation: tracks_mean
+      target_column: Value
+      metrics: [pearson, spearman]
+      group_by: [Element, Cell_Type]
+      locus_to_ontology:
+        F9: *id002
+        GP1BA: ['EFO:0002067']
+        HBB: ['EFO:0002067']
+        HBG1: *id003
+        HNF4A: *id004
+        IRF4: ['UBERON:0002097_CL:2000000', 'UBERON:0002097_CL:2000045', 'EFO:0005720']
+        IRF6: ['UBERON:0002097_CL:0000312', 'UBERON:0002097_CL:1001606']
+        LDLR: ['UBERON:0002113_CL:1000507']
+        MSMB: *id005
+        PKLR: ['EFO:0002067']
+        SORT1: ['EFO:0001187']
+        TERT: ['UBERON:0002113_CL:1000507']
+        ZFAND3: *id006
+      condition_track_modes:
+        UBERON:0002107_CL:0000765: imputed_supported

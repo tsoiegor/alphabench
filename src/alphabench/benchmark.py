@@ -6,6 +6,8 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any
 
+from filelock import FileLock
+
 from alphabench import __version__
 from alphabench.config import ModelConfig, Settings
 from alphabench.io import file_state, fingerprint, read_json, write_json, write_parquet
@@ -85,6 +87,11 @@ class Benchmark(ABC):
         return DataStatus.combine(self.check_downloaded(), self.check_processed())
 
     def process(self) -> None:
+        self.prepared_path.parent.mkdir(parents=True, exist_ok=True)
+        with FileLock(str(self.prepared_path) + ".lock"):
+            self._process_locked()
+
+    def _process_locked(self) -> None:
         self.check_downloaded().require()
         for name in self.reference_names:
             self.references[name].process()
@@ -115,6 +122,10 @@ class Benchmark(ABC):
     def validate_model_config(self, model_config: ModelConfig) -> None:
         """Check declarative compatibility before starting expensive workers."""
 
+    def bind_model(self, model, model_config: ModelConfig):
+        """Built-ins can wrap the native model; external benchmarks receive it directly."""
+        return model
+
     def validate_model(self, model) -> None:
         """Check the loaded model's capabilities before prediction."""
 
@@ -137,6 +148,8 @@ class Benchmark(ABC):
 
     def run(self, model, *, output_dir: Path, model_config: ModelConfig, resume=False) -> dict:
         self.check_ready().require()
+        self.validate_model_config(model_config)
+        model = self.bind_model(model, model_config)
         self.validate_model(model)
         output_dir.mkdir(parents=True, exist_ok=True)
         signature = fingerprint(
@@ -183,9 +196,8 @@ class Benchmark(ABC):
 
 
 def package_versions() -> dict[str, str]:
-    result = {}
+    result = {"alphabench": __version__}
     for package in [
-        "alphabench",
         "alphagenome",
         "alphagenome_research",
         "jax",

@@ -82,7 +82,8 @@ class _QueueWriter(io.TextIOBase):
 
 def _worker(config_data, tasks, events, mask, label, run_dir, resume):
     # The spawn target's imports are CPU-only. Set this before any model/JAX import.
-    os.environ["CUDA_VISIBLE_DEVICES"] = mask
+    if mask is not None:
+        os.environ["CUDA_VISIBLE_DEVICES"] = mask
     writer = _QueueWriter(events, label)
     original_stdout, original_stderr = sys.stdout, sys.stderr
     sys.stdout = sys.stderr = writer
@@ -90,7 +91,8 @@ def _worker(config_data, tasks, events, mask, label, run_dir, resume):
         suite = SuiteConfig.model_validate(config_data)
         from alphabench.models import load_model
 
-        print(f"Loading {suite.model.checkpoint} on GPU {mask}", flush=True)
+        target = "API" if suite.model.hosted else f"GPU {mask}"
+        print(f"Loading {suite.model.backend}/{suite.model.checkpoint} on {target}", flush=True)
         model = load_model(suite.model, make_references(suite))
         print("Model loaded", flush=True)
         while (benchmark_id := tasks.get()) is not None:
@@ -133,8 +135,9 @@ def run_suite(suite: SuiteConfig, names: list[str], *, resume: Path | None = Non
         benchmark.validate_model_config(suite.model)
         benchmark.check_ready().require()
     references = make_references(suite)
-    for name in suite.model.references.values():
-        references[name].check_processed().require()
+    if not suite.model.hosted:
+        for name in suite.model.references.values():
+            references[name].check_processed().require()
     for resources in annotation_downloads(suite.model, references).values():
         for resource in resources.values():
             if not resource.check_downloaded().ready:
@@ -143,16 +146,26 @@ def run_suite(suite: SuiteConfig, names: list[str], *, resume: Path | None = Non
                     "Run 'alphabench download --config <config.yaml>' first."
                 )
 
-    visible = visible_gpus()
-    indices = (
-        list(range(len(visible))) if suite.execution.devices == "auto" else suite.execution.devices
-    )
-    if any(index >= len(visible) for index in indices):
-        raise ValueError(f"Requested GPU index exceeds {len(visible)} visible GPU(s)")
-    selected = [(index, visible[index]) for index in indices]
-    if suite.execution.mode == "sequential":
-        selected = selected[:1]
-    selected = selected[: len(names)]
+    if suite.model.hosted:
+        from alphabench.models import api_key
+
+        api_key()
+        if suite.execution.devices != "auto":
+            raise ValueError("GPU devices are only valid for a local model")
+        selected = [(0, None)]
+    else:
+        visible = visible_gpus()
+        indices = (
+            list(range(len(visible)))
+            if suite.execution.devices == "auto"
+            else suite.execution.devices
+        )
+        if any(index >= len(visible) for index in indices):
+            raise ValueError(f"Requested GPU index exceeds {len(visible)} visible GPU(s)")
+        selected = [(index, visible[index]) for index in indices]
+        if suite.execution.mode == "sequential":
+            selected = selected[:1]
+        selected = selected[: len(names)]
 
     resolved = suite.model_dump(mode="json")
     if resume is not None:
@@ -171,12 +184,18 @@ def run_suite(suite: SuiteConfig, names: list[str], *, resume: Path | None = Non
         run_dir = suite.output_dir / f"{timestamp}-{uuid4().hex[:8]}"
         run_dir.mkdir(parents=True, exist_ok=False)
     print(f"Run directory: {run_dir}", flush=True)
-    print(f"Using {len(selected)} GPU worker(s) for {len(names)} benchmark(s)", flush=True)
+    worker_type = "api" if suite.model.hosted else "gpu"
+    print(
+        f"Using {len(selected)} {worker_type.upper()} worker(s) for {len(names)} benchmark(s)",
+        flush=True,
+    )
     manifest = {
         "config": resolved,
         "benchmarks": names,
         "status": "running",
-        "workers": [{"visible_index": index, "mask": mask} for index, mask in selected],
+        "workers": [
+            {"type": worker_type, "visible_index": index, "mask": mask} for index, mask in selected
+        ],
     }
     write_json(run_dir / "run.json", manifest)
 
@@ -193,7 +212,15 @@ def run_suite(suite: SuiteConfig, names: list[str], *, resume: Path | None = Non
         for index, mask in selected:
             process = context.Process(
                 target=_worker,
-                args=(resolved, tasks, events, mask, f"gpu:{index}", run_dir, resume is not None),
+                args=(
+                    resolved,
+                    tasks,
+                    events,
+                    mask,
+                    f"{worker_type}:{index}",
+                    run_dir,
+                    resume is not None,
+                ),
             )
             process.start()
             processes.append(process)
@@ -232,7 +259,7 @@ def run_suite(suite: SuiteConfig, names: list[str], *, resume: Path | None = Non
     for name in names:
         results.setdefault(
             name,
-            {"status": "failed", "error": "GPU worker exited before completing this benchmark"},
+            {"status": "failed", "error": "Worker exited before completing this benchmark"},
         )
     success = (
         not worker_errors
